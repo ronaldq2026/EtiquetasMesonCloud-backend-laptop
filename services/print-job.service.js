@@ -13,6 +13,10 @@ const AUDIT_MAX_BYTES = 10 * 1024 * 1024;
 let mutationQueue = Promise.resolve();
 const activeBatches = new Set();
 
+function isRfOrigin(origin) {
+  return origin === 'file-all' || origin === 'file-selected';
+}
+
 function now() {
   return new Date().toISOString();
 }
@@ -331,7 +335,11 @@ async function processBatch(printId, batchNumber, { allowRetry = false } = {}) {
   if (prepared.alreadyConfirmed) return summarize(prepared.job);
   const { batch, lockKey } = prepared;
   try {
-    const result = await printEtiquetasBatch(batch.products);
+    const result = await printEtiquetasBatch(batch.products, {
+      rf: isRfOrigin(prepared.job.origin),
+      printId,
+      batchNumber: batch.batchNumber
+    });
     return await enqueueMutation(async () => {
       const state = await loadState();
       const job = state.jobs[printId];

@@ -5,6 +5,11 @@ const path = require('path');
 const os = require('os');
 const { execFile } = require('child_process');
 
+const RF_DIAGNOSTIC_MAX_BYTES = 5 * 1024 * 1024;
+const RF_DIAGNOSTIC_DIR = path.join(__dirname, '..', 'logs');
+const RF_DIAGNOSTIC_PATH = path.join(RF_DIAGNOSTIC_DIR, 'rf-print-diagnostics.jsonl');
+let rfDiagnosticQueue = Promise.resolve();
+
 // ------------------------------------------------
 // CONFIG
 // ------------------------------------------------
@@ -54,6 +59,55 @@ function formatDateCL(date) {
   return `${String(d.getUTCDate()).padStart(2,'0')}/${
     String(d.getUTCMonth() + 1).padStart(2,'0')
   }/${d.getUTCFullYear()}`;
+}
+
+function countCommand(zpl, command) {
+  return (zpl.match(new RegExp(`\\${command}`, 'g')) || []).length;
+}
+
+function hasDynamicControlCharacter(value) {
+  return typeof value === 'string' && /[\\^~]/.test(value);
+}
+
+function dynamicValuesContainControlCharacters(product) {
+  return [
+    product?.producto,
+    product?.sku,
+    product?.ean13,
+    product?.codigoBarras,
+    product?.unidadMedida,
+    product?.validoHasta,
+    product?.vigenciaFin
+  ].some(hasDynamicControlCharacter);
+}
+
+function queueRfDiagnostic(event) {
+  rfDiagnosticQueue = rfDiagnosticQueue.then(async () => {
+    await fs.promises.mkdir(RF_DIAGNOSTIC_DIR, { recursive: true });
+
+    try {
+      const stat = await fs.promises.stat(RF_DIAGNOSTIC_PATH);
+      if (stat.size >= RF_DIAGNOSTIC_MAX_BYTES) {
+        const archivePath = path.join(
+          RF_DIAGNOSTIC_DIR,
+          `rf-print-diagnostics-${new Date().toISOString().replace(/[:.]/g, '-')}.jsonl`
+        );
+        await fs.promises.rename(RF_DIAGNOSTIC_PATH, archivePath);
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+
+    await fs.promises.appendFile(
+      RF_DIAGNOSTIC_PATH,
+      `${JSON.stringify({ timestamp: new Date().toISOString(), ...event })}\n`,
+      'utf8'
+    );
+  }).catch((error) => {
+    console.error('[RF-DIAGNOSTIC] No se pudo registrar diagnóstico:', error.message);
+  });
+
+  return rfDiagnosticQueue;
 }
 
 // ------------------------------------------------
@@ -112,19 +166,54 @@ const LOTE_SIZE = 50;
 // ------------------------------------------------
 // PRINT RAW WINDOWS
 // ------------------------------------------------
-async function sendWindowsRaw(zpl) {
+async function sendWindowsRaw(zpl, diagnosticContext = null) {
   const uniqueId = `${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
   const tmp = path.join(os.tmpdir(), `label_batch_${uniqueId}.zpl`);
+  const expectedBytes = Buffer.byteLength(zpl, 'utf8');
 
   await fs.promises.writeFile(tmp, zpl, 'utf8');
 
   try {
+    if (diagnosticContext?.rf) {
+      let tempStat = null;
+      try {
+        tempStat = await fs.promises.stat(tmp);
+      } catch (_) {
+        // El resultado de la existencia se registra abajo.
+      }
+
+      await queueRfDiagnostic({
+        type: 'raw_file_ready',
+        printId: diagnosticContext.printId,
+        batchNumber: diagnosticContext.batchNumber,
+        filePath: path.basename(tmp),
+        tempFileExists: Boolean(tempStat),
+        tempFileBytes: tempStat?.size ?? null,
+        expectedBytes,
+        byteLengthMatches: tempStat?.size === expectedBytes
+      });
+    }
+
     await new Promise((resolve, reject) => {
       execFile(
         'cmd.exe',
         ['/d', '/c', 'copy', '/y', '/b', tmp, PRINTER_SHARE],
         { windowsHide: true },
-        (err) => {
+        (err, stdout, stderr) => {
+          if (diagnosticContext?.rf) {
+            void queueRfDiagnostic({
+              type: 'raw_send_result',
+              printId: diagnosticContext.printId,
+              batchNumber: diagnosticContext.batchNumber,
+              expectedBytes,
+              ok: !err,
+              exitCode: err?.code ?? 0,
+              errorMessage: err?.message ?? null,
+              stdout: stdout || null,
+              stderr: stderr || null
+            });
+          }
+
           if (err) reject(err);
           else resolve();
         }
@@ -152,7 +241,7 @@ async function printEtiquetaOferta(payload) {
   };
 }
 
-async function printEtiquetasBatch(productos = []) {
+async function printEtiquetasBatch(productos = [], printContext = {}) {
   if (!Array.isArray(productos) || productos.length === 0) {
     return {
       ok: true,
@@ -169,6 +258,23 @@ async function printEtiquetasBatch(productos = []) {
   for (const p of productos) {
     const qty = Math.max(1, Number(p.cantidad) || 1);
     const zpl = buildEtiqueta(p).trim();
+
+    if (printContext.rf) {
+      void queueRfDiagnostic({
+        type: 'zpl_generated',
+        printId: printContext.printId,
+        batchNumber: printContext.batchNumber,
+        sku: p?.sku ?? null,
+        utf8Bytes: Buffer.byteLength(zpl, 'utf8'),
+        xaCount: countCommand(zpl, '^XA'),
+        xzCount: countCommand(zpl, '^XZ'),
+        fdCount: countCommand(zpl, '^FD'),
+        fsCount: countCommand(zpl, '^FS'),
+        hasExpectedCommands: ['^XA', '^XZ', '^FD', '^FS'].every((command) => zpl.includes(command)),
+        dynamicValuesContainControlCharacters: dynamicValuesContainControlCharacters(p)
+      });
+    }
+
     for (let i = 0; i < qty; i++) {
       todasLasEtiquetas.push(zpl);
     }
@@ -189,7 +295,7 @@ async function printEtiquetasBatch(productos = []) {
     const zplConcat = lote.join('\n') + '\n';
 
     try {
-      await sendWindowsRaw(zplConcat);
+      await sendWindowsRaw(zplConcat, printContext);
       lotesEnviados++;
       etiquetasEnviadas += lote.length;
 
