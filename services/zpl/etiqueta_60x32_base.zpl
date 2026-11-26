@@ -1,6 +1,6 @@
 ^XA
 ^CI28
-^MMT
+{ZPL_PRINT_MODE}
 
 ^PW480
 ^LL248

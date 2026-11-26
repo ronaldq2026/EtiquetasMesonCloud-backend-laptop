@@ -3,12 +3,15 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { execFile } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 
 const RF_DIAGNOSTIC_MAX_BYTES = 5 * 1024 * 1024;
 const RF_DIAGNOSTIC_DIR = path.join(__dirname, '..', 'logs');
 const RF_DIAGNOSTIC_PATH = path.join(RF_DIAGNOSTIC_DIR, 'rf-print-diagnostics.jsonl');
 let rfDiagnosticQueue = Promise.resolve();
+const WINDOWS_PRINTER_NAME = 'flejes';
+const PRINTER_MODEL_CACHE_TTL_MS = 5 * 60 * 1000;
+let printerModelCache = null;
 
 // ------------------------------------------------
 // CONFIG
@@ -18,6 +21,73 @@ const TEMPLATE_PATH =
 
 const PRINTER_SHARE =
   process.env.ZEBRA_SHARE_PATH || '\\\\localhost\\Zebra';
+
+function identifyPrinterModel(driverName) {
+  const driver = String(driverName || '').toUpperCase();
+  if (driver.includes('GC420')) return 'GC420T';
+  if (driver.includes('ZD220')) return 'ZD220T';
+  return 'UNKNOWN';
+}
+
+function commandForPrinterModel(model) {
+  return model === 'ZD220T' ? '^ML' : '^MMT';
+}
+
+function detectPrinterModel() {
+  const nowMs = Date.now();
+  if (printerModelCache && nowMs - printerModelCache.detectedAt < PRINTER_MODEL_CACHE_TTL_MS) {
+    return printerModelCache;
+  }
+
+  const command = [
+    `Get-Printer -Name '${WINDOWS_PRINTER_NAME}' -ErrorAction Stop`,
+    'Select-Object Name, DriverName, PortName, ShareName',
+    'ConvertTo-Json -Compress'
+  ].join(' | ');
+
+  try {
+    const raw = execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', command],
+      { encoding: 'utf8', windowsHide: true, timeout: 5000 }
+    ).trim();
+
+    if (!raw) {
+      throw new Error(`Windows no devolvió la impresora "${WINDOWS_PRINTER_NAME}"`);
+    }
+
+    const printer = JSON.parse(raw);
+    const model = identifyPrinterModel(printer.DriverName);
+    const zplCommand = commandForPrinterModel(model);
+
+    console.log(`[ZEBRA] Impresora Windows: ${printer.Name || WINDOWS_PRINTER_NAME}`);
+    console.log(`[ZEBRA] Driver detectado: ${printer.DriverName || '(sin driver)'}`);
+    if (model === 'UNKNOWN') {
+      console.warn(`[ZEBRA] Modelo no reconocido. Se mantiene fallback ^MMT. Driver: ${printer.DriverName || '(sin driver)'}`);
+    } else {
+      console.log(`[ZEBRA] Modelo identificado: ${model}`);
+    }
+    console.log(`[ZEBRA] Comando ZPL seleccionado: ${zplCommand}`);
+
+    printerModelCache = {
+      detectedAt: nowMs,
+      printer,
+      model,
+      zplCommand
+    };
+    return printerModelCache;
+  } catch (error) {
+    const reason = error?.message || String(error);
+    console.warn(`[ZEBRA] No se pudo detectar la impresora "${WINDOWS_PRINTER_NAME}". Se mantiene fallback ^MMT. Motivo: ${reason}`);
+    printerModelCache = {
+      detectedAt: nowMs,
+      printer: null,
+      model: 'UNKNOWN',
+      zplCommand: '^MMT'
+    };
+    return printerModelCache;
+  }
+}
 
 // ------------------------------------------------
 // HELPERS
@@ -116,6 +186,7 @@ function queueRfDiagnostic(event) {
 function buildEtiqueta(data) {
 
   const template = fs.readFileSync(TEMPLATE_PATH, 'utf8');
+  const zplPrintMode = detectPrinterModel().zplCommand;
 
   // -------------------------
   // Precios
@@ -151,6 +222,7 @@ function buildEtiqueta(data) {
   const ean = data.ean13 || data.codigoBarras || '';
 
   return template
+    .replace('{ZPL_PRINT_MODE}', zplPrintMode)
     .replace('{PRODUCTO}', data.producto || '')
     .replace('{PRECIO_NORMAL}', precioNormalPrint)
     .replace('{PRECIO}', precioFinal || '')
@@ -330,5 +402,8 @@ module.exports = {
 	buildEtiqueta,
   printEtiquetaOferta,
   printEtiquetasBatch,
-  printEtiquetas  
+  printEtiquetas,
+  identifyPrinterModel,
+  commandForPrinterModel,
+  detectPrinterModel
 };
