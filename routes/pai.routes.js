@@ -3,7 +3,7 @@ const multer = require('multer');
 const router = express.Router();
 
 const { getSkusCentralizados } = require('../services/oracle.service');
-const { getProductoPorSku,getProductosPorSku } = require('../services/pos.service');
+const { getProductoPorSku,getProductosPorSku, getCacheVersion } = require('../services/pos.service');
 const { toNumericSku } = require('../utils/sku');
 
 const fs = require('fs');
@@ -117,6 +117,7 @@ router.get('/api/pai/leer-centralizado', async (req, res) => {
 
     return res.json({
       total: skus.length,
+      cacheVersion: await getCacheVersion(),
       conOferta: {
         total: conOferta.length,
         items: conOferta
@@ -135,6 +136,15 @@ router.get('/api/pai/leer-centralizado', async (req, res) => {
       ok: false,
       message: 'Error leyendo centralizado'
     });
+  }
+});
+
+router.get('/api/pai/pos-cache-version', async (_req, res) => {
+  try {
+    return res.json({ ok: true, version: await getCacheVersion() });
+  } catch (err) {
+    console.error('? Error leyendo versión de cache POS:', err);
+    return res.status(500).json({ ok: false, message: 'Error leyendo versión de cache POS' });
   }
 });
 
@@ -217,6 +227,7 @@ router.get('/api/pai/leer-etiquetarf', async (req, res) => {
     res.json({
       total: skus.length,
       archivo: latestFile,
+      cacheVersion: await getCacheVersion(),
       raw,
 
       conOferta: {

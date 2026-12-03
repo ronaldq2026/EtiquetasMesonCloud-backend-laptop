@@ -275,6 +275,14 @@ async function cargarCache(force = false) {
   await verificarYRecargarCache(force || mapProductos.size === 0 || mapOfertas.size === 0);
 }
 
+async function getCacheVersion() {
+  await verificarYRecargarCache();
+  return {
+    mapre: statMAPRE.mtimeMs ? `${statMAPRE.mtimeMs}:${statMAPRE.size}` : null,
+    dpofe: statDPOFE.mtimeMs ? `${statDPOFE.mtimeMs}:${statDPOFE.size}` : null
+  };
+}
+
 function elegirMejorOferta(ofertas = []) {
 
   if (!ofertas.length) return null;
@@ -438,5 +446,6 @@ module.exports = {
   getProductoPorSku,
   getProductosPorSku,
   cargarCache,
-  verificarYRecargarCache
+  verificarYRecargarCache,
+  getCacheVersion
 };
